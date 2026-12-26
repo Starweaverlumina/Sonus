@@ -402,6 +402,36 @@ header h1{font-family:'Archivo Black',sans-serif;font-size:26px;letter-spacing:-
   background:var(--accent2);cursor:pointer}
 .vz-time{font-size:10px;font-weight:700;color:var(--text2);flex-shrink:0;font-variant-numeric:tabular-nums}
 #visualsView{padding:0 14px 90px}
+/* ── beat loop ── */
+.loop-bar{margin:0 14px 12px;padding:11px;border-radius:14px;background:var(--surface2);
+  border:2px solid var(--surface3);transition:border-color .2s,background .2s}
+.loop-bar.on{border-color:var(--accent2);background:rgba(0,229,160,.07)}
+.lp-toggle{width:100%;min-height:50px;border-radius:12px;border:none;cursor:pointer;
+  background:var(--surface3);color:var(--text);font-family:'DM Sans',sans-serif;
+  font-size:14px;font-weight:800}
+.loop-bar.on .lp-toggle{background:var(--accent2);color:#06231a}
+.lp-toggle:active{transform:scale(.97)}
+.lp-row{display:flex;align-items:center;gap:8px;margin-top:9px}
+.lp-lab{font-size:15px;flex-shrink:0}
+#lpBpm{flex:1;min-width:0;height:34px;-webkit-appearance:none;border:none;padding:0;outline:none;
+  background:linear-gradient(var(--surface3),var(--surface3)) center/100% 6px no-repeat}
+#lpBpm::-webkit-slider-thumb{-webkit-appearance:none;width:26px;height:26px;border-radius:50%;
+  background:var(--accent2);cursor:pointer;border:2px solid var(--surface2)}
+#lpBpm::-moz-range-thumb{width:26px;height:26px;border:2px solid var(--surface2);
+  border-radius:50%;background:var(--accent2);cursor:pointer}
+.lp-bpm{font-size:11px;font-weight:800;color:var(--text2);flex-shrink:0;
+  font-variant-numeric:tabular-nums;min-width:58px;text-align:right}
+.lp-foot{display:flex;align-items:center;gap:9px;margin-top:9px}
+.lp-count{flex:1;font-size:11px;font-weight:800;color:var(--accent2)}
+.lp-stop{min-height:44px;padding:0 16px;border-radius:11px;border:none;cursor:pointer;
+  background:rgba(255,61,113,.18);color:var(--accent);
+  font-family:'DM Sans',sans-serif;font-size:12px;font-weight:800}
+.lp-stop:active{transform:scale(.95)}
+/* a looping pad is ringed, and flashes on every repeat */
+.sound-pad.looping{outline:3px solid var(--accent2);outline-offset:-3px}
+.sound-pad.lp-hit{animation:lpHit .2s ease-out}
+@keyframes lpHit{0%{transform:scale(1.06);filter:brightness(1.5)}100%{transform:none;filter:none}}
+@media (prefers-reduced-motion: reduce){.sound-pad.lp-hit{animation:none}}
 .st-strip{position:relative}
 .st-strip::after{content:'';position:absolute;top:0;right:0;bottom:10px;width:28px;pointer-events:none;background:linear-gradient(90deg,transparent,var(--bg))}
 .st-styles{display:flex;gap:8px;overflow-x:auto;padding:4px 0 10px;scrollbar-width:none;scroll-behavior:smooth}
@@ -560,6 +590,17 @@ header h1{font-family:'Archivo Black',sans-serif;font-size:26px;letter-spacing:-
   <div class="voice-bar" id="voiceBar"><div class="voice-bar-inner" id="voiceBarInner"><div class="voice-indicator"></div><div class="voice-status" id="voiceStatus">Tap mic to start...</div><span class="voice-timeout" id="voiceTimeout"></span><button class="voice-help-btn" id="voiceHelpBtn">❓</button></div></div>
   <div class="search-bar pads-view-el" id="searchBar"><input type="text" id="searchInput" placeholder="Search sounds..."></div>
   <div class="categories pads-view-el" id="categories"></div>
+  <div class="loop-bar pads-view-el" id="loopBar">
+    <button class="lp-toggle" id="lpToggle">🔁 Turn on Loop</button>
+    <div class="lp-row">
+      <span class="lp-lab">🐢</span>
+      <input type="range" id="lpBpm" min="60" max="180" value="100">
+      <span class="lp-lab">🐇</span>
+      <span class="lp-bpm" id="lpBpmVal">100 BPM</span>
+    </div>
+    <div class="lp-foot"><span class="lp-count" id="lpCount"></span>
+      <button class="lp-stop" id="lpStop" style="display:none">⏹ Stop all</button></div>
+  </div>
   <div class="grid-wrapper pads-view-el" id="gridWrapper"><div class="sound-grid" id="soundGrid"></div></div>
 
   <!-- NOTES MODE -->
@@ -1961,6 +2002,110 @@ const Viz=(()=>{
   return{open,close,render,setMode,setSource,pickFile,toggleFile,seekFile,
          _modes:MODES,_beats:()=>beats,
          _state:()=>({mode,source,playing:filePlaying,dur:fileBuf?fileBuf.duration:0,pos:pos()})};
+})();
+
+
+// ═══ BEAT LOOP ═══
+// Tap a pad and it repeats until you tap it again. The point is that the
+// repeats line up: looping a buffer at its own raw length means two sounds
+// drift apart within seconds and what you get is a mess rather than a beat.
+// So every loop re-triggers on one shared clock instead, and each sound picks
+// a repeat length that fits it - a short sound every beat, a long one every
+// two, four or eight - which is what keeps a pile of taps sounding deliberate.
+const BeatLoop=(()=>{
+  const LOOKAHEAD=.35, TICK=45;
+  let loops=new Map(), bpm=100, playing=false, timer=null,
+      nextBeat=0, beatCount=0, flashes=[];
+
+  const ctx=()=>AudioEngine.getContext();
+  const beatDur=()=>60/bpm;
+
+  // Round the sound's own length up to a power of two in beats, so a loop
+  // always lands on a beat and never half way through one.
+  function beatsFor(id){
+    const buf=AppState.decodedBuffers.get(id);
+    if(!buf)return 1;
+    const n=buf.duration/beatDur();
+    if(n<=1.05)return 1;
+    return Math.min(8,Math.pow(2,Math.ceil(Math.log2(n))));
+  }
+
+  function schedule(){
+    const c=ctx(),horizon=c.currentTime+LOOKAHEAD;
+    let guard=0;
+    while(nextBeat<horizon&&guard++<16){
+      for(const [id,L] of loops){
+        if(beatCount%L.every!==0)continue;
+        const s2=AppState.sounds.find(x=>x.id===id);
+        AudioEngine.playScheduled(id,{volume:((s2&&s2.volume!=null?s2.volume:80)/100)},nextBeat);
+        pulse(id,nextBeat);
+      }
+      nextBeat+=beatDur();beatCount++;
+    }
+  }
+  function pulse(id,when){
+    const c=ctx(),delay=Math.max(0,(when-c.currentTime)*1000);
+    flashes.push(setTimeout(()=>{
+      const el=document.querySelector(`.sound-pad[data-id="${id}"]`);
+      if(!el)return;
+      el.classList.remove('lp-hit');void el.offsetWidth;el.classList.add('lp-hit');
+    },delay));
+  }
+  function start(){
+    if(playing)return;
+    playing=true;beatCount=0;nextBeat=ctx().currentTime+.12;
+    schedule();clearInterval(timer);timer=setInterval(schedule,TICK);
+  }
+  function stop(){
+    playing=false;clearInterval(timer);timer=null;
+    flashes.forEach(clearTimeout);flashes=[];
+    loops.clear();
+    document.querySelectorAll('.sound-pad.looping').forEach(el=>el.classList.remove('looping'));
+    AudioEngine.stopScheduled&&AudioEngine.stopScheduled();
+    render();
+  }
+  function toggle(id){
+    if(loops.has(id)){
+      loops.delete(id);
+      const el=document.querySelector(`.sound-pad[data-id="${id}"]`);
+      if(el)el.classList.remove('looping');
+      if(!loops.size)stop();else render();
+      return;
+    }
+    if(!AppState.decodedBuffers.has(id)){UI.showToast('That sound is still loading');return}
+    loops.set(id,{every:beatsFor(id)});
+    const el=document.querySelector(`.sound-pad[data-id="${id}"]`);
+    if(el)el.classList.add('looping');
+    start();render();
+  }
+  function setBpm(v){
+    bpm=Math.max(60,Math.min(180,parseInt(v,10)||100));
+    // Re-fit every running loop: at a new tempo a sound may need a different
+    // number of beats to fit inside.
+    for(const [id,L] of loops)L.every=beatsFor(id);
+    const lab=document.getElementById('lpBpmVal');
+    if(lab)lab.textContent=bpm+' BPM';
+  }
+  function render(){
+    const bar=document.getElementById('loopBar');
+    if(!bar)return;
+    bar.classList.toggle('on',AppState.loopMode);
+    const btn=document.getElementById('lpToggle');
+    if(btn)btn.innerHTML=AppState.loopMode?'🔁 Loop is ON — tap pads to add them':'🔁 Turn on Loop';
+    const cnt=document.getElementById('lpCount');
+    if(cnt)cnt.textContent=loops.size?loops.size+' looping':'';
+    const sb=document.getElementById('lpStop');
+    if(sb)sb.style.display=loops.size?'':'none';
+  }
+  function setMode(on){
+    AppState.loopMode=on;
+    const t=document.getElementById('loopToggle');
+    if(t)t.classList.toggle('active',on);
+    if(!on)stop();else render();
+  }
+  return{toggle,stop,setBpm,render,setMode,isLooping:id=>loops.has(id),
+         _state:()=>({bpm,count:loops.size,playing,
+           every:[...loops].map(([id,L])=>({id,every:L.every}))})};
 })();
 
 // ═══ ★ TEXT TO SPEECH ═══
@@ -4008,13 +4153,22 @@ function switchMode(mode){
 function setupEvents(){
   document.getElementById('bankBar').addEventListener('click',e=>{const tab=e.target.closest('.bank-tab'),add=e.target.closest('#bankAddQuick');if(tab){AppState.activeBank=tab.dataset.bank;AppState.activeCategory='All';UI.renderBanks();UI.renderCategories();UI.renderGrid()}else if(add){const n=prompt('New bank name:');if(n)Banks.add(n)}});
   document.getElementById('categories').addEventListener('click',e=>{const c=e.target.closest('.cat-chip');if(!c)return;AppState.activeCategory=c.dataset.cat;UI.renderCategories();UI.renderGrid()});
-  document.getElementById('soundGrid').addEventListener('click',e=>{const pad=e.target.closest('.sound-pad');if(!pad)return;const id=pad.dataset.id;if(AppState.editMode){if(e.target.closest('.delete-badge'))UI.deleteSound(id);return}if(AudioEngine.isPlaying(id))AudioEngine.stop(id);else{const s=AppState.sounds.find(x=>x.id===id);if(s)AudioEngine.play(id,(s.volume||80)/100,s.loopDefault||AppState.loopMode)}UI.renderGrid()});
+  document.getElementById('soundGrid').addEventListener('click',e=>{const pad=e.target.closest('.sound-pad');if(!pad)return;const id=pad.dataset.id;if(AppState.editMode){if(e.target.closest('.delete-badge'))UI.deleteSound(id);return}if(AppState.loopMode){BeatLoop.toggle(id);return}
+    if(AudioEngine.isPlaying(id))AudioEngine.stop(id);else{const s=AppState.sounds.find(x=>x.id===id);if(s)AudioEngine.play(id,(s.volume||80)/100,s.loopDefault)}UI.renderGrid()});
   let lastTid=null,lastTtime=0;document.getElementById('soundGrid').addEventListener('click',e=>{if(!AppState.editMode)return;const pad=e.target.closest('.sound-pad');if(!pad||e.target.closest('.delete-badge'))return;const now=Date.now();if(pad.dataset.id===lastTid&&now-lastTtime<400){UI.openEditModal(pad.dataset.id);lastTid=null}else{lastTid=pad.dataset.id;lastTtime=now}});
   let lpt;document.getElementById('soundGrid').addEventListener('touchstart',e=>{const p=e.target.closest('.sound-pad');if(!p||AppState.editMode)return;lpt=setTimeout(()=>UI.openEditModal(p.dataset.id),600)},{passive:true});document.getElementById('soundGrid').addEventListener('touchend',()=>clearTimeout(lpt));document.getElementById('soundGrid').addEventListener('touchmove',()=>clearTimeout(lpt));
   document.getElementById('searchToggle').addEventListener('click',()=>{AppState.searchVisible=!AppState.searchVisible;document.getElementById('searchBar').classList.toggle('visible',AppState.searchVisible);document.getElementById('searchToggle').classList.toggle('active',AppState.searchVisible);if(AppState.searchVisible)document.getElementById('searchInput').focus();else{AppState.searchQuery='';document.getElementById('searchInput').value='';UI.renderGrid()}});
   document.getElementById('voiceToggle').addEventListener('click',()=>VoiceEngine.toggle());
   document.getElementById('editToggle').addEventListener('click',()=>{AppState.editMode=!AppState.editMode;document.getElementById('editToggle').classList.toggle('active',AppState.editMode);UI.renderGrid()});
-  document.getElementById('loopToggle').addEventListener('click',()=>{AppState.loopMode=!AppState.loopMode;document.getElementById('loopToggle').classList.toggle('active',AppState.loopMode);UI.showToast(AppState.loopMode?'Loop ON':'Loop OFF');UI.renderGrid()});
+  document.getElementById('loopToggle').addEventListener('click',()=>{
+    BeatLoop.setMode(!AppState.loopMode);
+    UI.showToast(AppState.loopMode?'Loop ON — tap pads to build a beat':'Loop OFF');UI.renderGrid()});
+  document.getElementById('lpToggle').addEventListener('click',()=>{
+    BeatLoop.setMode(!AppState.loopMode);
+    UI.showToast(AppState.loopMode?'Tap pads to add them to the beat':'Loop OFF');UI.renderGrid()});
+  document.getElementById('lpStop').addEventListener('click',()=>{BeatLoop.stop();UI.renderGrid()});
+  document.getElementById('lpBpm').addEventListener('input',e=>BeatLoop.setBpm(e.target.value));
+  BeatLoop.render();
   document.getElementById('favToggle').addEventListener('click',()=>{AppState.favoritesOnly=!AppState.favoritesOnly;document.getElementById('favToggle').classList.toggle('active',AppState.favoritesOnly);UI.showToast(AppState.favoritesOnly?'Showing favorites':'Showing all');UI.renderGrid()});
   document.getElementById('searchInput').addEventListener('input',e=>{AppState.searchQuery=e.target.value;UI.renderGrid()});
   document.getElementById('recordBtn').addEventListener('click',()=>Recorder.toggle());
