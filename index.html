@@ -934,7 +934,9 @@ const AudioEngine=(()=>{let ctx=null;
   let outNode=null;
   function out(){
     const c=getContext();
-    if(!outNode){outNode=c.createGain();outNode.gain.value=1;outNode.connect(c.destination)}
+    if(!outNode||outNode.context!==c){
+      outNode=c.createGain();outNode.gain.value=1;outNode.connect(c.destination);
+    }
     return outNode;
   }
   function playScheduled(id,volOrOpts,when){
@@ -3660,7 +3662,9 @@ const Studio=(()=>{
     for(const e of evs){
       const t=base+e.step*stepDur()+swingOffset(e.step);
       try{e.fn(t)}catch(err){}
-      scheduleMove(e.part,t);            // the character moves when its sound fires
+      // The picture must never be able to stop the sound: an error here used to
+      // throw out of scheduleBar and take the rest of the bar with it.
+      try{scheduleMove(e.part,t)}catch(err){}
     }
     flashAt(base,bar);
   }
@@ -3675,6 +3679,7 @@ const Studio=(()=>{
   function start(){
     if(playing)return;
     const c=ctx();
+    if(c.state==='suspended'){try{c.resume()}catch(e){}}
     token++;playing=true;
     barCount=0;nextBar=c.currentTime+.12;originTime=nextBar;
     tick();clearInterval(timer);timer=setInterval(tick,TICK);
@@ -3894,7 +3899,10 @@ const Studio=(()=>{
     styleIdx=Math.max(0,Math.min(STYLES.length-1,i));
     variation=0;
     // Restart cleanly on the new tempo; parts stay exactly as the child left them.
-    if(wasPlaying){stop();start()}else render();
+    // If any part is lit, the new style should be audible straight away rather
+    // than leaving a screen full of switched-on parts making no sound.
+    const anyOn=Object.keys(on).some(k=>on[k]&&(k!=='voice'||voiceBuf));
+    if(wasPlaying||anyOn){stop();start()}else render();
     scrollChipIntoView();
     if(beatOpen)startPlayhead();
     UI.showToast(style().name);
@@ -3932,6 +3940,9 @@ const Studio=(()=>{
   function setGroove(v){groove=Math.max(0,Math.min(1,(parseInt(v,10)||0)/100))}
   function togglePart(k){
     if(k==='voice'&&!voiceBuf){record();return}
+    // Nothing playing but this part already lit? The child is asking for sound,
+    // not asking to switch the part off. Start the music.
+    if(!playing&&on[k]){start();return}
     on[k]=!on[k];
     if(on[k]&&!playing)start();else render();
   }
